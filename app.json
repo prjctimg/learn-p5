@@ -35,6 +35,7 @@
               "arm64-v8a",
               "armeabi-v7a"
             ],
+            "minSdkVersion": 28,
             "ndkVersion": "27.1.12297006",
             "useLegacyPackaging": true,
             "enableProguardInReleaseBuilds": true,
