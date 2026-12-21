@@ -15,7 +15,7 @@ import { DEFAULTS } from "../constants/Defaults";
 import { STORAGE_KEYS } from "../constants/StorageKeys";
 
 export default function RootLayout() {
-  const [loaded] = useFonts({
+  const [loaded, fontError] = useFonts({
     JetBrainsMono: require("../../assets/fonts/JetBrainsMono-Regular.ttf"),
     "JetBrainsMono-Bold": require("../../assets/fonts/JetBrainsMono-Bold.ttf"),
     "JetBrainsMono-Italic": require("../../assets/fonts/JetBrainsMono-Italic.ttf"),
@@ -30,7 +30,9 @@ export default function RootLayout() {
     });
   }, []);
 
-  if (!loaded) {
+  // Proceed on font load failure too: a missing/corrupt font must degrade
+  // to the system font, never leave the app stuck on the loading screen.
+  if (!loaded && !fontError) {
     return (
       <View style={{ flex: 1, backgroundColor: "#FFFFFF", justifyContent: "center", alignItems: "center" }}>
         <Text style={{ color: accentColor, fontSize: 16 }}>Loading...</Text>

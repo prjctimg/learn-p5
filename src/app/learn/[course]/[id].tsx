@@ -668,7 +668,8 @@ case "editorTapped":
    }
 
    const val = await AsyncStorage.getItem(STORAGE_KEYS.completedLessons);
-   const arr: string[] = val ? JSON.parse(val) : [];
+   let arr: string[] = [];
+   try { arr = val ? JSON.parse(val) : []; } catch { arr = []; }
    if (!arr.includes(key)) {
    arr.push(key);
    await AsyncStorage.setItem(STORAGE_KEYS.completedLessons, JSON.stringify(arr));
@@ -682,7 +683,8 @@ case "editorTapped":
    );
    if (allDone) {
    const prev = await AsyncStorage.getItem(STORAGE_KEYS.completedCourses);
-   const courses: string[] = prev ? JSON.parse(prev) : [];
+   let courses: string[] = [];
+   try { courses = prev ? JSON.parse(prev) : []; } catch { courses = []; }
    if (!courses.includes(course)) {
    courses.push(course);
    await AsyncStorage.setItem(STORAGE_KEYS.completedCourses, JSON.stringify(courses));

@@ -68,6 +68,30 @@ function dateKey(ts: number): string {
   return new Date(ts).toISOString().split("T")[0];
 }
 
+// Corrupt persisted JSON must degrade to empty state, never throw into the
+// exercise-completion flow (which would lose the unlock + progress save).
+function parseJsonArray<T>(raw: string | null): T[] {
+  if (!raw) return [];
+  try {
+    const value: unknown = JSON.parse(raw);
+    return Array.isArray(value) ? (value as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseJsonRecord(raw: string | null): Record<string, string> {
+  if (!raw) return {};
+  try {
+    const value: unknown = JSON.parse(raw);
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, string>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Record a completion event and return the list of achievement IDs that
  * became newly unlocked as a result (idempotent on exerciseId per day —
@@ -78,7 +102,7 @@ export async function recordCompletion(
   durationMs?: number
 ): Promise<string[]> {
   const eventsRaw = await AsyncStorage.getItem(EVENTS_KEY);
-  const events: CompletionEvent[] = eventsRaw ? JSON.parse(eventsRaw) : [];
+  const events: CompletionEvent[] = parseJsonArray<CompletionEvent>(eventsRaw);
 
   // De-duplicate by exerciseId within today's date bucket.
   const today = dateKey(Date.now());
@@ -91,9 +115,9 @@ export async function recordCompletion(
   }
 
   const unlockedRaw = await AsyncStorage.getItem(UNLOCKED_KEY);
-  const unlocked: string[] = unlockedRaw ? JSON.parse(unlockedRaw) : [];
+  const unlocked: string[] = parseJsonArray<string>(unlockedRaw);
   const unlockedAtRaw = await AsyncStorage.getItem(UNLOCKED_AT_KEY);
-  const unlockedAt: Record<string, string> = unlockedAtRaw ? JSON.parse(unlockedAtRaw) : {};
+  const unlockedAt: Record<string, string> = parseJsonRecord(unlockedAtRaw);
   const newlyUnlocked: string[] = [];
 
   function grant(id: string, predicate: () => boolean) {
@@ -146,12 +170,12 @@ export async function recordCompletion(
 
 export async function getUnlockedAchievements(): Promise<string[]> {
   const raw = await AsyncStorage.getItem(UNLOCKED_KEY);
-  return raw ? JSON.parse(raw) : [];
+  return parseJsonArray<string>(raw);
 }
 
 export async function getUnlockedAchievementsAt(): Promise<Record<string, string>> {
   const raw = await AsyncStorage.getItem(UNLOCKED_AT_KEY);
-  return raw ? JSON.parse(raw) : {};
+  return parseJsonRecord(raw);
 }
 
 export function useAchievements() {
