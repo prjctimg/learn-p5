@@ -1,0 +1,3 @@
+- Fix course content download: check HTTP status, fall back to fetch transport, retry manifest
+- Bundle a content seed so the app boots offline on first launch instead of sticking on the loading screen
+- Fix potential hangs/crashes from font load failure and corrupt saved progress data
