@@ -1,0 +1,28 @@
+name: Build & Publish Release APK
+
+# Thin caller: the real workflow lives in prjctimg/automata as a reusable
+# workflow. Calling it from here keeps checkout/publish scoped to this
+# repo (its GITHUB_TOKEN), unlike a centrally-dispatched run in automata
+# which would need a cross-repo PAT. Tag pushes and manual dispatches
+# with an explicit tag input both work.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release (e.g. v0.7.1)
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: prjctimg/automata/.github/workflows/learn-p5-release-workflow.yml@main
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
+    secrets: inherit
