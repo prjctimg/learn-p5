@@ -104,8 +104,9 @@ function SymbolDetail({ symbol }: { symbol: string }) {
  );
  }
 
- const syntaxTokens = highlightSyntax(sym.syntax.replace(/\n/g, " "), colorScheme);
- const refUrl = `https://p5js.org/reference/p5/${sym.name.toLowerCase()}/`;
+ const symParams = Array.isArray(sym.params) ? sym.params : [];
+ const syntaxTokens = highlightSyntax(String(sym.syntax || `${sym.name}()`).replace(/\n/g, " "), colorScheme);
+ const refUrl = `https://p5js.org/reference/p5/${encodeURIComponent(String(sym.name || "").toLowerCase())}/`;
 
    return (
    <View style={[styles.flex1, { backgroundColor: colors.surface }]}>
@@ -194,7 +195,7 @@ function SymbolDetail({ symbol }: { symbol: string }) {
   </>
 )}
 
- {sym.params.length > 0 && (
+ {symParams.length > 0 && (
  <>
  <Text style={[styles.sectionTitle, { color: colors.onSurface, marginBottom: 12 }]}>
  Parameters
@@ -202,7 +203,7 @@ function SymbolDetail({ symbol }: { symbol: string }) {
  </>
 )}
 
- {sym.params.map((item, i) => (
+ {symParams.map((item, i) => (
  <View key={item.name}>
  <View style={[styles.flexRow, styles.paramRow]}>
  <View style={styles.flex1}>
@@ -219,7 +220,7 @@ function SymbolDetail({ symbol }: { symbol: string }) {
  </Text>
  </View>
  </View>
- {i < sym.params.length - 1 && (
+ {i < symParams.length - 1 && (
  <View style={{ height: 1, backgroundColor: colors.outlineVariant + "30" }} />
  )}
  </View>
@@ -261,7 +262,7 @@ function SymbolDetail({ symbol }: { symbol: string }) {
  </View>
 
  <Pressable
- onPress={() => Linking.openURL(refUrl)}
+ onPress={() => { Linking.openURL(refUrl).catch(() => {}); }}
  style={({ pressed }) => [
  styles.officialDocsLink,
  { backgroundColor: pressed ? derivedColors.primaryContainer + "33" : colors.surfaceDim },
@@ -280,7 +281,8 @@ function SymbolDetail({ symbol }: { symbol: string }) {
 }
 
 export default function Reference() {
-  const { symbol } = useLocalSearchParams<{ symbol?: string }>();
+  const params = useLocalSearchParams<{ symbol?: string | string[] }>();
+  const symbol = Array.isArray(params.symbol) ? params.symbol[0] : params.symbol;
   const router = useRouter();
   const { colorScheme, derivedColors } = useThemeContext();
   const colors = Colors[colorScheme];
@@ -336,6 +338,7 @@ export default function Reference() {
 
   const renderListModules = () => (
     <FlatList
+      key="ref-modules-list"
       style={[styles.flex1, { paddingHorizontal: 16 }]}
       contentContainerStyle={{ paddingTop: 8, paddingBottom: 32 }}
       data={moduleGroups}
@@ -385,6 +388,7 @@ export default function Reference() {
 
   const renderGridModules = () => (
     <FlatList
+      key="ref-modules-grid"
       style={[styles.flex1, { paddingHorizontal: 16 }]}
       contentContainerStyle={{ paddingTop: 8, paddingBottom: 32 }}
       data={moduleGroups}
@@ -420,6 +424,7 @@ export default function Reference() {
 
   const renderSearchResults = () => (
     <FlatList
+      key="ref-search-list"
       style={[styles.flex1, { paddingHorizontal: 16 }]}
       contentContainerStyle={{ paddingTop: 8, paddingBottom: 32 }}
       data={filteredSymbols ?? []}

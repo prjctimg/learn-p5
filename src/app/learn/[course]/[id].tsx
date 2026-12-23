@@ -47,7 +47,9 @@ function advanceToNextExercise(
 }
 
 export default function Exercise() {
- const { course, id } = useLocalSearchParams<{ course: string; id: string }>();
+ const params = useLocalSearchParams<{ course?: string | string[]; id?: string | string[] }>();
+ const course = Array.isArray(params.course) ? params.course[0] : params.course ?? "";
+ const id = Array.isArray(params.id) ? params.id[0] : params.id ?? "";
  const router = useRouter();
  const insets = useSafeAreaInsets();
  const [state, dispatch] = useReducer(exerciseReducer, {

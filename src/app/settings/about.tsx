@@ -35,7 +35,7 @@ export default function About() {
             ))}
           </Svg>
           <Pressable
-            onPress={() => Linking.openURL("https://p5js.org")}
+            onPress={() => { Linking.openURL("https://p5js.org").catch(() => {}); }}
             accessibilityRole="link"
             accessibilityLabel="Visit the official p5.js website"
           >

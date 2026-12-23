@@ -23,4 +23,5 @@ export const STORAGE_KEYS = {
   playgroundIndex: "playground_index",
   playgroundActiveSketchId: "playground_active_sketch_id",
   playgroundGithubAuth: "playground_github_auth_meta",
+  playgroundStoragePermission: "playground_storage_permission",
 };

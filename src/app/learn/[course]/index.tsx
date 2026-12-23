@@ -13,7 +13,8 @@ import { STORAGE_KEYS } from "../../../constants/StorageKeys";
 import { isExerciseLocked } from "../../../utils/isExerciseLocked";
 
 export default function CourseDetail() {
- const { course } = useLocalSearchParams<{ course: string }>();
+ const params = useLocalSearchParams<{ course?: string | string[] }>();
+ const course = Array.isArray(params.course) ? params.course[0] : params.course ?? "";
  const router = useRouter();
  const [courseData, setCourseData] = useState<Course | null>(null);
  const [loading, setLoading] = useState(true);

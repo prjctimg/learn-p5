@@ -30,9 +30,13 @@ export default function PlaygroundIndex() {
   useFocusEffect(useCallback(() => { refresh(); }, [refresh]));
 
   const handleCreate = async () => {
-    const sketch = await createSketch();
-    await refresh();
-    router.push(`/playground/${sketch.id}`);
+    try {
+      const sketch = await createSketch();
+      await refresh();
+      router.push(`/playground/${sketch.id}`);
+    } catch (e: any) {
+      Alert.alert("Could not create sketch", e?.message || String(e));
+    }
   };
 
   const handleDelete = (sketch: Sketch) => {
@@ -42,22 +46,30 @@ export default function PlaygroundIndex() {
         text: "Delete",
         style: "destructive",
         onPress: async () => {
-          await deleteSketch(sketch.id);
-          await refresh();
+          try {
+            await deleteSketch(sketch.id);
+            await refresh();
+          } catch (e: any) {
+            Alert.alert("Could not delete sketch", e?.message || String(e));
+          }
         },
       },
     ]);
   };
 
   const handleRename = async (sketch: Sketch) => {
-    if (renamingId === sketch.id) {
-      await renameSketch(sketch.id, renameValue);
-      setRenamingId(null);
-      setRenameValue("");
-      await refresh();
-    } else {
-      setRenamingId(sketch.id);
-      setRenameValue(sketch.name);
+    try {
+      if (renamingId === sketch.id) {
+        await renameSketch(sketch.id, renameValue);
+        setRenamingId(null);
+        setRenameValue("");
+        await refresh();
+      } else {
+        setRenamingId(sketch.id);
+        setRenameValue(sketch.name);
+      }
+    } catch (e: any) {
+      Alert.alert("Could not rename sketch", e?.message || String(e));
     }
   };
 

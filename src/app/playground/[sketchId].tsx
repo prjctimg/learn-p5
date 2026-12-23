@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  View, Text, Pressable, StyleSheet, Modal, ScrollView, TextInput, Alert, Platform,
+  View, Text, Pressable, StyleSheet, Modal, ScrollView, TextInput, Alert, Platform, Image,
 } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 // safe area not needed here
@@ -24,12 +24,14 @@ import { detectP5AssetType, evaluateAddonCompatibility } from "../../utils/playg
 import { P5_ADDON_CATALOG } from "../../data/p5Addons";
 import { createId } from "../../utils/playground/id";
 import {
-  loadGitHubAuth, clearGitHubAuth, signInWithToken, getGitHubRedirectUri, exchangeGitHubCode, useGitHubAuthRequest,
+  loadGitHubAuth, clearGitHubAuth, signInWithGitHubDeviceFlow, GITHUB_CLIENT_ID,
 } from "../../utils/playground/githubAuth";
+import type { DeviceFlowStart } from "../../utils/playground/githubAuth";
 import { syncSketchToGist } from "../../utils/playground/githubGistSync";
 // (unused import removed)
 
 import { parseFrameInput } from "../../utils/playground/frames";
+import { ensureStoragePermission } from "../../utils/playground/storagePermission";
 
 async function buildAssetMap(sketch: Sketch): Promise<Record<string, string>> {
   const map: Record<string, string> = {};
@@ -53,7 +55,8 @@ async function buildAssetMap(sketch: Sketch): Promise<Record<string, string>> {
 }
 
 export default function PlaygroundSketchScreen() {
-  const { sketchId } = useLocalSearchParams<{ sketchId: string }>();
+  const params = useLocalSearchParams<{ sketchId?: string | string[] }>();
+  const sketchId = (Array.isArray(params.sketchId) ? params.sketchId[0] : params.sketchId) ?? "";
   const router = useRouter();
   // (no safe area inset usage)
   const { colorScheme, derivedColors } = useThemeContext();
@@ -73,13 +76,13 @@ export default function PlaygroundSketchScreen() {
   const [frameInput, setFrameInput] = useState("0, 30, 60");
   const [capturedFrames, setCapturedFrames] = useState<{ frame: number; dataUrl: string }[]>([]);
   const [githubAuth, setGithubAuth] = useState<GitHubAuthState | null>(null);
-  const [tokenInput, setTokenInput] = useState("");
   const [syncing, setSyncing] = useState(false);
   const [status, setStatus] = useState("");
-  const [clientId, setClientId] = useState("");
-  const [clientSecret, setClientSecret] = useState("");
-
-  const [, response, promptAsync] = useGitHubAuthRequest(clientId);
+  const [assetsPreviewOpen, setAssetsPreviewOpen] = useState(false);
+  const [assetPreviewUrls, setAssetPreviewUrls] = useState<Record<string, string>>({});
+  const [githubSigningIn, setGithubSigningIn] = useState(false);
+  const [deviceFlow, setDeviceFlow] = useState<DeviceFlowStart | null>(null);
+  const githubSignInCancelRef = useRef<{ cancelled: boolean } | null>(null);
 
   const load = useCallback(async () => {
     if (!sketchId) return;
@@ -99,7 +102,15 @@ export default function PlaygroundSketchScreen() {
         }
         setCode(nextCode);
         setInitialCode(nextCode);
-        setAssetMap(await buildAssetMap(s));
+        const nextAssetMap = await buildAssetMap(s);
+        setAssetMap(nextAssetMap);
+        const previews: Record<string, string> = {};
+        for (const file of s.files) {
+          if (file.kind === "code") continue;
+          const uri = nextAssetMap[file.path] || nextAssetMap[file.name];
+          if (uri) previews[file.path] = uri;
+        }
+        setAssetPreviewUrls(previews);
         setHtmlKey((k) => k + 1);
       }
       setGithubAuth(await loadGitHubAuth());
@@ -111,23 +122,15 @@ export default function PlaygroundSketchScreen() {
   useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
-    if (response?.type === "success" && clientId) {
-      const { code } = response.params;
-      (async () => {
-        try {
-          const token = await exchangeGitHubCode({ code, clientId, clientSecret: clientSecret || undefined, redirectUri: getGitHubRedirectUri() });
-          const auth = await signInWithToken(token);
-          setGithubAuth(auth);
-          setStatus("GitHub connected");
-        } catch (e: any) {
-          setStatus(`GitHub OAuth failed: ${e.message || String(e)}. You can paste a personal access token instead.`);
-        }
-      })();
-    }
-  }, [response, clientId, clientSecret]);
+    return () => {
+      if (githubSignInCancelRef.current) githubSignInCancelRef.current.cancelled = true;
+    };
+  }, []);
 
   const html = useMemo(() => {
     if (!sketch || !runtimeAssets.ready) return null;
+    // htmlKey is an explicit refresh trigger (e.g. after asset import/reload).
+    void htmlKey;
     return getPlaygroundHtml({
       code: initialCode,
       colorScheme,
@@ -168,64 +171,83 @@ export default function PlaygroundSketchScreen() {
           break;
       }
     } catch {}
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- savePngDataUrl is intentionally not memoized; sketch.name is tracked.
   }, [saveCode, sketch?.name]);
 
-  async function savePngDataUrl(dataUrl: string, name: string) {
+  async function savePngDataUrlInternal(dataUrl: string, name: string): Promise<string | null> {
     const base64 = dataUrlToBase64(dataUrl);
     if (Platform.OS === "web") {
       const a = document.createElement("a");
       a.href = dataUrl;
       a.download = name;
       a.click();
-      return;
+      return name;
     }
-    const dir = `${FileSystem.cacheDirectory}playground-exports/`;
+    const dir = `${FileSystem.documentDirectory ?? FileSystem.cacheDirectory}playground-exports/`;
     const info = await FileSystem.getInfoAsync(dir);
     if (!info.exists) await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
     const uri = `${dir}${Date.now()}-${name}`;
     await FileSystem.writeAsStringAsync(uri, base64, { encoding: FileSystem.EncodingType.Base64 });
-    if (await Sharing.isAvailableAsync()) {
-      await Sharing.shareAsync(uri, { mimeType: "image/png", dialogTitle: "Export PNG" });
-    } else {
-      Alert.alert("Exported", `Saved to ${uri}`);
+    return uri;
+  }
+
+  async function savePngDataUrl(dataUrl: string, name: string, options?: { silent?: boolean }) {
+    const allowed = await ensureStoragePermission();
+    if (!allowed) {
+      Alert.alert("Storage permission required", "Storage permission is needed to save captured frames and screenshots.");
+      return null;
     }
+    const uri = await savePngDataUrlInternal(dataUrl, name);
+    if (!uri) return null;
+    if (Platform.OS !== "web" && !options?.silent) {
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(uri, { mimeType: "image/png", dialogTitle: "Export PNG" });
+      } else {
+        Alert.alert("Saved", `Saved to ${uri}`);
+      }
+    }
+    return uri;
   }
 
   const handleImportAsset = async () => {
     if (!sketch) return;
-    const result = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true, multiple: true });
-    if (result.canceled) return;
-    for (const asset of result.assets) {
-      const name = asset.name || "asset";
-      const mimeType = asset.mimeType || "application/octet-stream";
-      const detected = detectP5AssetType(name, mimeType);
-      if (!detected) {
-        Alert.alert("Unsupported asset", `"${name}" is not a recognized p5.js asset type. You can still import it, but p5 loaders may not support it.`);
-      }
-      if (detected?.requiresAddon) {
-        Alert.alert("Addon required", `${detected.label} files may require ${detected.requiresAddon}. Add the addon in Addons if needed.`);
-      }
-      try {
-        if (Platform.OS === "web") {
-          const resp = await fetch(asset.uri);
-          const blob = await resp.blob();
-          const dataUrl = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result));
-            reader.onerror = () => reject(reader.error);
-            reader.readAsDataURL(blob);
-          });
-          await importBinaryAsset(sketch.id, name, dataUrlToBase64(dataUrl), mimeType);
-        } else {
-          const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
-          await importBinaryAsset(sketch.id, name, base64, mimeType);
+    try {
+      const result = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true, multiple: true });
+      if (result.canceled) return;
+      for (const asset of result.assets) {
+        const name = asset.name || "asset";
+        const mimeType = asset.mimeType || "application/octet-stream";
+        const detected = detectP5AssetType(name, mimeType);
+        if (!detected) {
+          Alert.alert("Unsupported asset", `"${name}" is not a recognized p5.js asset type. You can still import it, but p5 loaders may not support it.`);
         }
-      } catch (e: any) {
-        Alert.alert("Import failed", e.message || String(e));
+        if (detected?.requiresAddon) {
+          Alert.alert("Addon required", `${detected.label} files may require ${detected.requiresAddon}. Add the addon in Addons if needed.`);
+        }
+        try {
+          if (Platform.OS === "web") {
+            const resp = await fetch(asset.uri);
+            const blob = await resp.blob();
+            const dataUrl = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result));
+              reader.onerror = () => reject(reader.error);
+              reader.readAsDataURL(blob);
+            });
+            await importBinaryAsset(sketch.id, name, dataUrlToBase64(dataUrl), mimeType);
+          } else {
+            const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
+            await importBinaryAsset(sketch.id, name, base64, mimeType);
+          }
+        } catch (e: any) {
+          Alert.alert("Import failed", e.message || String(e));
+        }
       }
+      await load();
+      setStatus("Assets imported");
+    } catch (e: any) {
+      Alert.alert("Import failed", e?.message || String(e));
     }
-    await load();
-    setStatus("Assets imported");
   };
 
   const handleAddAddon = async (entry: P5AddonCatalogEntry) => {
@@ -284,9 +306,24 @@ export default function PlaygroundSketchScreen() {
 
   const handleExportCapturedFrames = async () => {
     if (capturedFrames.length === 0) return;
+    const allowed = await ensureStoragePermission();
+    if (!allowed) {
+      Alert.alert("Storage permission required", "Storage permission is needed to save captured frames and screenshots.");
+      return;
+    }
+    const saved: string[] = [];
     for (let i = 0; i < capturedFrames.length; i++) {
       const f = capturedFrames[i];
-      await savePngDataUrl(f.dataUrl, `${sketch?.name || "sketch"}-frame-${f.frame}.png`);
+      const uri = await savePngDataUrlInternal(f.dataUrl, `${sketch?.name || "sketch"}-frame-${f.frame}.png`);
+      if (uri) saved.push(uri);
+    }
+    if (saved.length > 0) {
+      setStatus(`Saved ${saved.length} frame(s)`);
+      if (Platform.OS !== "web" && saved.length === 1 && await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(saved[0], { mimeType: "image/png", dialogTitle: "Export PNG" });
+      } else if (Platform.OS !== "web") {
+        Alert.alert("Frames saved", `Saved ${saved.length} frame(s) to your device.`);
+      }
     }
   };
 
@@ -307,28 +344,46 @@ export default function PlaygroundSketchScreen() {
     }
   };
 
-  const handleConnectToken = async () => {
-    if (!tokenInput.trim()) return;
+  const handleGitHubSignIn = async () => {
+    if (!GITHUB_CLIENT_ID) {
+      Alert.alert("GitHub sign-in unavailable", "GitHub sign-in is not configured for this build.");
+      return;
+    }
+    if (githubSigningIn) return;
+    const signal = { cancelled: false };
+    githubSignInCancelRef.current = signal;
+    setGithubSigningIn(true);
+    setDeviceFlow(null);
+    setStatus("Starting GitHub sign-in...");
     try {
-      const auth = await signInWithToken(tokenInput.trim());
+      const auth = await signInWithGitHubDeviceFlow({
+        signal,
+        onCode: (start) => {
+          setDeviceFlow(start);
+          setStatus("Finish sign-in in your browser, then return to Learn P5.");
+        },
+      });
+      if (signal.cancelled) return;
       setGithubAuth(auth);
-      setTokenInput("");
+      setDeviceFlow(null);
       setStatus("GitHub connected");
     } catch (e: any) {
-      Alert.alert("GitHub sign-in failed", e.message || String(e));
+      if (!signal.cancelled) {
+        const message = e?.message || String(e);
+        setStatus(message);
+        Alert.alert("GitHub sign-in failed", message);
+      }
+    } finally {
+      if (githubSignInCancelRef.current === signal) githubSignInCancelRef.current = null;
+      if (!signal.cancelled) setGithubSigningIn(false);
     }
   };
 
-  const handleOAuth = async () => {
-    if (!clientId.trim()) {
-      Alert.alert("Missing Client ID", "Enter a GitHub OAuth App client ID, or use a personal access token below.");
-      return;
-    }
-    try {
-      await promptAsync();
-    } catch (e: any) {
-      Alert.alert("OAuth failed", e.message || String(e));
-    }
+  const handleCancelGitHubSignIn = () => {
+    if (githubSignInCancelRef.current) githubSignInCancelRef.current.cancelled = true;
+    setGithubSigningIn(false);
+    setDeviceFlow(null);
+    setStatus("GitHub sign-in cancelled");
   };
 
   if (loading || !sketch) {
@@ -351,6 +406,54 @@ export default function PlaygroundSketchScreen() {
         <ActionBtn icon="github" label="Sync" onPress={() => setSyncVisible(true)} colors={colors} primary={derivedColors.primary} />
       </View>
       {status ? <Text style={[styles.status, { color: colors.textSecondary }]}>{status}</Text> : null}
+
+      <View style={styles.assetPreviewHeader}>
+        <Pressable
+          onPress={() => setAssetsPreviewOpen((v) => !v)}
+          style={({ pressed }) => [styles.assetPreviewToggle, { backgroundColor: colors.surfaceDim }, pressed && { opacity: 0.7 }]}
+          accessibilityRole="button"
+          accessibilityLabel={assetsPreviewOpen ? "Hide imported assets preview" : "Show imported assets preview"}
+        >
+          <MaterialCommunityIcons name={assetsPreviewOpen ? "chevron-down" : "chevron-right"} size={16} color={derivedColors.primary} />
+          <Text style={[styles.assetPreviewToggleText, { color: colors.onSurface }]}>
+            Imported assets ({(sketch.files.filter((f) => f.kind !== "code")).length})
+          </Text>
+          <MaterialCommunityIcons name={assetsPreviewOpen ? "eye-off-outline" : "eye-outline"} size={16} color={colors.textSecondary} />
+        </Pressable>
+      </View>
+
+      {assetsPreviewOpen ? (
+        <View style={[styles.assetPreviewPanel, { borderColor: colors.outlineVariant, backgroundColor: colors.surfaceDim }]}>
+          {sketch.files.filter((f) => f.kind !== "code").length === 0 ? (
+            <Text style={[styles.modalHint, { color: colors.textSecondary, marginBottom: 0 }]}>No imported assets yet. Use Assets to import images, audio, fonts, or models.</Text>
+          ) : (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingVertical: 4 }}>
+              {sketch.files.filter((f) => f.kind !== "code").map((file) => {
+                const previewUri = assetPreviewUrls[file.path];
+                const isImage = /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(file.name) || file.mimeType.startsWith("image/");
+                return (
+                  <View key={file.id} style={[styles.assetCard, { borderColor: colors.outlineVariant, backgroundColor: colors.surface }]}>
+                    {isImage && previewUri ? (
+                      <Image source={{ uri: previewUri }} style={styles.assetThumb} resizeMode="contain" />
+                    ) : (
+                      <View style={[styles.assetThumb, styles.assetThumbPlaceholder]}>
+                        <MaterialCommunityIcons
+                          name={file.mimeType.startsWith("audio/") ? "music-note" : file.mimeType.startsWith("font/") || /\.(ttf|otf|woff2?)$/i.test(file.name) ? "format-font" : file.mimeType.startsWith("model/") || /\.(obj|stl|gltf|glb)$/i.test(file.name) ? "cube-outline" : "file-outline"}
+                          size={24}
+                          color={derivedColors.primary}
+                        />
+                      </View>
+                    )}
+                    <Text style={[styles.assetName, { color: colors.onSurface }]} numberOfLines={1}>{file.name}</Text>
+                    <Text style={[styles.assetMeta, { color: colors.textSecondary }]} numberOfLines={1}>{file.kind}</Text>
+                  </View>
+                );
+              })}
+            </ScrollView>
+          )}
+        </View>
+      ) : null}
+
       {html ? (
         <WebView
           ref={webViewRef}
@@ -431,21 +534,32 @@ export default function PlaygroundSketchScreen() {
                   <Text style={[styles.modalHint, { color: colors.onSurface }]}>Connected as {githubAuth.user.login}</Text>
                   <View style={{ flexDirection: "row", gap: 8, marginTop: 12 }}>
                     <Pressable onPress={handleSync} disabled={syncing} style={[styles.primaryBtn, { backgroundColor: derivedColors.primary, opacity: syncing ? 0.6 : 1 }]}><Text style={[styles.primaryBtnText, { color: colors.onPrimary }]}>{syncing ? "Syncing..." : "Sync Sketch"}</Text></Pressable>
-                    <Pressable onPress={async () => { await clearGitHubAuth(); setGithubAuth(null); }} style={[styles.secondaryBtn, { borderColor: colors.outlineVariant }]}><Text style={[styles.primaryBtnText, { color: colors.onSurface }]}>Disconnect</Text></Pressable>
+                    <Pressable onPress={async () => { await clearGitHubAuth(); setGithubAuth(null); setDeviceFlow(null); setStatus("GitHub disconnected"); }} style={[styles.secondaryBtn, { borderColor: colors.outlineVariant }]}><Text style={[styles.primaryBtnText, { color: colors.onSurface }]}>Disconnect</Text></Pressable>
                   </View>
                   {sketch.gistUrl ? <Text style={[styles.modalHint, { color: derivedColors.primary, marginTop: 8 }]}>{sketch.gistUrl}</Text> : null}
                 </View>
               ) : (
                 <View>
-                  <Text style={[styles.sectionTitle, { color: colors.onSurface }]}>OAuth (GitHub App)</Text>
-                  <Text style={[styles.modalHint, { color: colors.textSecondary }]}>Enter your GitHub OAuth App Client ID. Client secret is optional for token exchange; if exchange fails, use a personal access token below.</Text>
-                  <TextInput value={clientId} onChangeText={setClientId} style={[styles.input, { color: colors.onSurface, borderColor: colors.outlineVariant, backgroundColor: colors.surface }]} placeholder="GitHub OAuth Client ID" placeholderTextColor={colors.textSecondary} autoCapitalize="none" />
-                  <TextInput value={clientSecret} onChangeText={setClientSecret} style={[styles.input, { color: colors.onSurface, borderColor: colors.outlineVariant, backgroundColor: colors.surface, marginTop: 8 }]} placeholder="Client secret (optional)" placeholderTextColor={colors.textSecondary} autoCapitalize="none" secureTextEntry />
-                  <Pressable onPress={handleOAuth} style={[styles.primaryBtn, { backgroundColor: derivedColors.primary, marginTop: 10 }]}><Text style={[styles.primaryBtnText, { color: colors.onPrimary }]}>Sign in with GitHub</Text></Pressable>
-                  <Text style={[styles.sectionTitle, { color: colors.onSurface, marginTop: 16 }]}>Personal Access Token</Text>
-                  <Text style={[styles.modalHint, { color: colors.textSecondary }]}>Create a token with gist scope and paste it here.</Text>
-                  <TextInput value={tokenInput} onChangeText={setTokenInput} style={[styles.input, { color: colors.onSurface, borderColor: colors.outlineVariant, backgroundColor: colors.surface }]} placeholder="ghp_..." placeholderTextColor={colors.textSecondary} autoCapitalize="none" secureTextEntry />
-                  <Pressable onPress={handleConnectToken} style={[styles.secondaryBtn, { borderColor: colors.outlineVariant, marginTop: 10 }]}><Text style={[styles.primaryBtnText, { color: colors.onSurface }]}>Connect with Token</Text></Pressable>
+                  <Text style={[styles.modalHint, { color: colors.textSecondary }]}>Sign in with GitHub to sync this sketch as a Gist. You&apos;ll confirm access in your browser.</Text>
+                  <Pressable
+                    onPress={handleGitHubSignIn}
+                    disabled={githubSigningIn}
+                    style={[styles.primaryBtn, { backgroundColor: derivedColors.primary, marginTop: 10, opacity: githubSigningIn ? 0.7 : 1 }]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Sign in with GitHub"
+                  >
+                    <Text style={[styles.primaryBtnText, { color: colors.onPrimary }]}>{githubSigningIn ? "Waiting for GitHub..." : "Sign in with GitHub"}</Text>
+                  </Pressable>
+                  {deviceFlow ? (
+                    <View style={[styles.deviceCodeBox, { borderColor: colors.outlineVariant, backgroundColor: colors.surface }]}>
+                      <Text style={[styles.modalHint, { color: colors.textSecondary, marginBottom: 6 }]}>If your browser didn&apos;t fill the code automatically, enter this code on GitHub:</Text>
+                      <Text style={[styles.deviceCode, { color: colors.onSurface }]} selectable>{deviceFlow.userCode}</Text>
+                      <Text style={[styles.modalHint, { color: colors.textSecondary, marginTop: 6, marginBottom: 0 }]} selectable>{deviceFlow.verificationUri}</Text>
+                      <Pressable onPress={handleCancelGitHubSignIn} style={[styles.secondaryBtn, { borderColor: colors.outlineVariant, marginTop: 10 }]}>
+                        <Text style={[styles.primaryBtnText, { color: colors.onSurface }]}>Cancel</Text>
+                      </Pressable>
+                    </View>
+                  ) : null}
                 </View>
               )}
             </ScrollView>
@@ -482,6 +596,15 @@ const styles = StyleSheet.create({
   actionBtn: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 8 },
   actionBtnText: { fontFamily: "JetBrainsMono", fontSize: 11, fontWeight: "700" },
   status: { fontFamily: "JetBrainsMono", fontSize: 11, paddingHorizontal: 16, paddingBottom: 4 },
+  assetPreviewHeader: { paddingHorizontal: 12, paddingBottom: 8 },
+  assetPreviewToggle: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 8 },
+  assetPreviewToggleText: { flex: 1, fontFamily: "JetBrainsMono", fontSize: 12, fontWeight: "700" },
+  assetPreviewPanel: { marginHorizontal: 12, marginBottom: 8, borderWidth: 1, borderRadius: 8, padding: 10, maxHeight: 170 },
+  assetCard: { width: 110, borderWidth: 1, borderRadius: 8, padding: 8, alignItems: "center" },
+  assetThumb: { width: 84, height: 72, borderRadius: 6, marginBottom: 6, backgroundColor: "transparent" },
+  assetThumbPlaceholder: { alignItems: "center", justifyContent: "center" },
+  assetName: { fontFamily: "JetBrainsMono", fontSize: 10, fontWeight: "700", width: "100%" },
+  assetMeta: { fontFamily: "JetBrainsMono", fontSize: 9, marginTop: 2, width: "100%" },
   modalOverlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.5)", justifyContent: "flex-end" },
   modalCard: { maxHeight: "85%", borderTopLeftRadius: 16, borderTopRightRadius: 16, padding: 16 },
   modalHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 12 },
@@ -496,4 +619,6 @@ const styles = StyleSheet.create({
   primaryBtn: { paddingHorizontal: 14, paddingVertical: 10, borderRadius: 8, alignItems: "center" },
   secondaryBtn: { paddingHorizontal: 14, paddingVertical: 10, borderRadius: 8, alignItems: "center", borderWidth: 1 },
   primaryBtnText: { fontFamily: "JetBrainsMono", fontSize: 12, fontWeight: "700" },
+  deviceCodeBox: { marginTop: 12, borderWidth: 1, borderRadius: 8, padding: 12 },
+  deviceCode: { fontFamily: "JetBrainsMono", fontSize: 22, fontWeight: "700", letterSpacing: 2 },
 });

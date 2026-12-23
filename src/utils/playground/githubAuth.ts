@@ -1,6 +1,5 @@
 import * as SecureStore from "expo-secure-store";
 import * as WebBrowser from "expo-web-browser";
-import { makeRedirectUri, useAuthRequest } from "expo-auth-session";
 import { Platform } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import type { GitHubAuthState, GitHubUser } from "../../types";
@@ -9,6 +8,23 @@ WebBrowser.maybeCompleteAuthSession();
 
 const TOKEN_KEY = "playground_github_token";
 const USER_KEY = "playground_github_user";
+
+// Public GitHub OAuth App client ID for Learn P5 (Device Flow enabled).
+// Configure via EXPO_PUBLIC_GITHUB_CLIENT_ID.
+export const GITHUB_CLIENT_ID = process.env.EXPO_PUBLIC_GITHUB_CLIENT_ID ?? "";
+
+const GITHUB_DEVICE_CODE_URL = "https://github.com/login/device/code";
+const GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token";
+const GITHUB_USER_URL = "https://api.github.com/user";
+
+export type DeviceFlowStart = {
+  deviceCode: string;
+  userCode: string;
+  verificationUri: string;
+  verificationUriComplete?: string;
+  expiresIn: number;
+  interval: number;
+};
 
 async function secureGet(key: string): Promise<string | null> {
   if (Platform.OS === "web") return AsyncStorage.getItem(key);
@@ -21,16 +37,6 @@ async function secureSet(key: string, value: string): Promise<void> {
 async function secureDelete(key: string): Promise<void> {
   if (Platform.OS === "web") { await AsyncStorage.removeItem(key); return; }
   try { await SecureStore.deleteItemAsync(key); } catch { await AsyncStorage.removeItem(key); }
-}
-
-const discovery = {
-  authorizationEndpoint: "https://github.com/login/oauth/authorize",
-  tokenEndpoint: "https://github.com/login/oauth/access_token",
-  revocationEndpoint: "https://github.com/settings/connections/applications",
-};
-
-export function getGitHubRedirectUri() {
-  return makeRedirectUri({ scheme: "learnp5", path: "oauth/github" });
 }
 
 export async function loadGitHubAuth(): Promise<GitHubAuthState | null> {
@@ -55,7 +61,7 @@ export async function clearGitHubAuth(): Promise<void> {
 }
 
 export async function fetchGitHubUser(accessToken: string): Promise<GitHubUser> {
-  const res = await fetch("https://api.github.com/user", {
+  const res = await fetch(GITHUB_USER_URL, {
     headers: {
       Authorization: `Bearer ${accessToken}`,
       Accept: "application/vnd.github+json",
@@ -67,51 +73,101 @@ export async function fetchGitHubUser(accessToken: string): Promise<GitHubUser> 
   return { login: data.login, name: data.name, avatarUrl: data.avatar_url };
 }
 
-export async function exchangeGitHubCode(params: {
-  code: string;
-  clientId: string;
-  clientSecret?: string;
-  redirectUri: string;
-}): Promise<string> {
-  // GitHub token exchange requires client_secret for web OAuth apps. For native/mobile,
-  // a proxy or device flow is often used. We support direct exchange when clientSecret
-  // is provided (e.g. dev/testing) and otherwise expect a token to be supplied manually.
-  const body: Record<string, string> = {
-    client_id: params.clientId,
-    code: params.code,
-    redirect_uri: params.redirectUri,
-  };
-  if (params.clientSecret) body.client_secret = params.clientSecret;
-  const res = await fetch("https://github.com/login/oauth/access_token", {
+export async function startGitHubDeviceFlow(): Promise<DeviceFlowStart> {
+  if (!GITHUB_CLIENT_ID) {
+    throw new Error("GitHub sign-in is not configured.");
+  }
+  const res = await fetch(GITHUB_DEVICE_CODE_URL, {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({
+      client_id: GITHUB_CLIENT_ID,
+      scope: "gist read:user",
+    }),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok || data.error) {
-    throw new Error(data.error_description || data.error || `Token exchange failed: ${res.status}`);
+    throw new Error(data.error_description || data.error || `GitHub device flow failed: ${res.status}`);
   }
-  return data.access_token as string;
+  return {
+    deviceCode: data.device_code,
+    userCode: data.user_code,
+    verificationUri: data.verification_uri || "https://github.com/login/device",
+    verificationUriComplete: data.verification_uri_complete,
+    expiresIn: data.expires_in ?? 900,
+    interval: data.interval ?? 5,
+  };
 }
 
-export function useGitHubAuthRequest(clientId: string) {
-  const redirectUri = getGitHubRedirectUri();
-  return useAuthRequest(
-    {
-      clientId: clientId || "disabled",
-      scopes: ["gist", "read:user"],
-      redirectUri,
-      usePKCE: false,
-    },
-    discovery
-  );
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function signInWithToken(token: string): Promise<GitHubAuthState> {
-  const user = await fetchGitHubUser(token.trim());
-  const auth = { accessToken: token.trim(), user };
-  await saveGitHubAuth(auth);
-  return auth;
+export async function pollGitHubDeviceFlow(
+  start: DeviceFlowStart,
+  opts?: { signal?: { cancelled: boolean }; onPending?: () => void }
+): Promise<GitHubAuthState> {
+  const deadline = Date.now() + start.expiresIn * 1000;
+  let intervalMs = Math.max(5, start.interval) * 1000;
+
+  while (Date.now() < deadline) {
+    if (opts?.signal?.cancelled) throw new Error("Sign-in cancelled.");
+    await sleep(intervalMs);
+    if (opts?.signal?.cancelled) throw new Error("Sign-in cancelled.");
+
+    const res = await fetch(GITHUB_TOKEN_URL, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: GITHUB_CLIENT_ID,
+        device_code: start.deviceCode,
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+
+    if (data.access_token) {
+      const accessToken = String(data.access_token);
+      const user = await fetchGitHubUser(accessToken);
+      const auth = { accessToken, user };
+      await saveGitHubAuth(auth);
+      return auth;
+    }
+
+    if (data.error === "authorization_pending") {
+      opts?.onPending?.();
+      continue;
+    }
+    if (data.error === "slow_down") {
+      intervalMs += 5000;
+      continue;
+    }
+    if (data.error === "expired_token") {
+      throw new Error("GitHub sign-in expired. Please try again.");
+    }
+    if (data.error === "access_denied") {
+      throw new Error("GitHub sign-in was cancelled.");
+    }
+    if (data.error) {
+      throw new Error(data.error_description || data.error || "GitHub sign-in failed.");
+    }
+  }
+
+  throw new Error("GitHub sign-in timed out. Please try again.");
 }
 
-// end
+export async function signInWithGitHubDeviceFlow(
+  opts?: { signal?: { cancelled: boolean }; onCode?: (start: DeviceFlowStart) => void }
+): Promise<GitHubAuthState> {
+  const start = await startGitHubDeviceFlow();
+  opts?.onCode?.(start);
+
+  const url = start.verificationUriComplete || start.verificationUri;
+  try {
+    await WebBrowser.openBrowserAsync(url);
+  } catch {
+    // If browser open fails, the user can still use the code shown in UI.
+  }
+
+  return pollGitHubDeviceFlow(start, opts);
+}
