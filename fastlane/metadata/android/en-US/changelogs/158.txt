@@ -1,0 +1,4 @@
+- Fix reference grid view toggle crash and harden route/error handling
+- Ask for storage permission before saving playground screenshots and captured frames
+- Add toggleable preview for imported binary assets in the playground
+- Replace manual GitHub token setup with one-click device-flow sign-in
